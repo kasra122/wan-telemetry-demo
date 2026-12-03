@@ -1,0 +1,115 @@
+# WAN telemetry demo
+
+A runnable, laptop-sized version of a NetFlow telemetry pipeline for spotting **saturated WAN links**.
+One `docker compose up` starts a small simulated company WAN (an HQ and two branch offices running
+OSPF on FRR routers) with rate-limited links and live traffic, plus the full monitoring stack:
+
+```
+ routers ──NetFlow v9──▶ pmacct ──▶ Telegraf ──▶ InfluxDB ──▶ Grafana
+                                       ▲                         ▲
+                                  Prometheus  (monitors the pipeline itself)
+```
+
+![Grafana dashboard showing the HQ to Branch 1 link saturating](docs/dashboard.png)
+
+## Why a simulated network?
+
+Public traffic captures don't tell you how big each link is, so they can't honestly show
+"this link is 97% full". Here every WAN link has a known, enforced capacity, so utilization
+is a real percentage, and you can push a link to 100% on demand to watch the dashboard react.
+
+## The network
+
+```
+  b1-pc ── r2 ═══ 10 Mbit/s ═══╗
+  (Branch 1)                   r1 ── hq-pc
+  b2-pc ── r3 ═══ 20 Mbit/s ═══╝     (HQ)
+  (Branch 2)
+```
+
+| Piece | What it does |
+|---|---|
+| **r1, r2, r3** | [FRR](https://frrouting.org/) routers running OSPF, in a hub-and-spoke layout |
+| **Link capacity** | Linux `tc` token-bucket shaping on both ends of each WAN link (sizes set by `LINK_*_MBIT`, see below) |
+| **Branch / HQ PCs** | Alpine containers running `iperf3`: varied "office" traffic around the clock |
+| **NetFlow export** | `softflowd` on each branch router's WAN interface exports NetFlow v9 |
+| **pmacct (`nfacctd`)** | Collects flows and labels each one with its link and direction (`pmacct/pretag.map`), then writes 10-second totals |
+| **Telegraf** | Ships pmacct's totals into InfluxDB and attaches each link's capacity |
+| **InfluxDB 2** | Time-series storage |
+| **Grafana** | Dashboard: utilization as % of capacity, current load per link, throughput |
+| **Prometheus + cAdvisor** | Watch the pipeline's own services: is everything up, and are flow records still arriving? |
+
+## Run it
+
+You need [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS) or Docker Engine (Linux).
+
+```powershell
+git clone https://github.com/kasra122/wan-telemetry-demo.git
+cd wan-telemetry-demo
+docker compose up -d --build
+```
+
+Open **http://localhost:3001** (Grafana). The dashboard fills in within a minute.
+Port 3001 is used so it doesn't clash with dev servers on 3000; set `GRAFANA_PORT` in `.env` to change it (see below).
+
+Other UIs: Prometheus http://localhost:9090, InfluxDB http://localhost:8086 (user `admin`, password `demo-password`).
+
+### Saturate a link
+
+On Windows (PowerShell):
+
+```powershell
+.\scripts\saturate.ps1                                      # HQ -> Branch 1 for 2 minutes
+.\scripts\saturate.ps1 -Link hq-b2 -Direction up -Seconds 60
+```
+
+On macOS or Linux:
+
+```sh
+./scripts/saturate.sh hq-b1 down 120
+```
+
+This floods the link with four parallel TCP streams. Within about 30 seconds the line on the
+dashboard climbs to ~100% and turns red, then drops back when the test ends. Only one test per link runs at a time; the script tells you
+if one is already going.
+
+### Stop it
+
+```powershell
+docker compose down          # keep the stored data
+docker compose down -v       # also delete the stored data
+```
+
+## How utilization is calculated
+
+1. `softflowd` reports each active flow every ~5 s (short timeouts, so long transfers aren't reported only when they end).
+2. `pmacct` tags each flow by **which router exported it** (which link) and **whether the source or destination is the branch subnet** (direction),
+   then writes the bytes per link and direction every 10 seconds.
+3. Grafana sums bytes into 30-second windows: `bytes × 8 ÷ 30 s ÷ link capacity × 100 = % utilization`.
+   Incomplete windows at the edges of the time range are dropped so the graph doesn't show fake dips.
+
+Link capacities are set in one place (`LINK_HQ_B1_MBIT`, `LINK_HQ_B2_MBIT`): the `tc` shapers and the dashboard both read them.
+
+## Trying things
+
+- Change a link's size: copy `.env.example` to `.env`, set `LINK_HQ_B1_MBIT=5`, then run `docker compose up -d`.
+- Look at the routing: `docker compose exec r1 vtysh -c "show ip ospf neighbor"`
+- See the shaping: `docker compose exec r1-agent tc -s qdisc show dev wan-b1`
+- Raw pmacct output: `docker compose exec telegraf tail -f /data/flows.json`
+
+## Project layout
+
+```
+docker-compose.yml   the whole lab
+.env.example         optional settings: link capacities, Grafana port, demo credentials
+routers/             FRR configs (OSPF)
+agent/               sidecar: tc shaping + softflowd NetFlow export
+hosts/               traffic-generating PCs (iperf3)
+pmacct/              NetFlow collector config and link/direction labelling
+telegraf/            pmacct -> InfluxDB, adds link capacity
+grafana/             datasources and the dashboard (generated by build_dashboard.py)
+prometheus/          scrape config for monitoring the pipeline
+scripts/             saturate a link on demand
+```
+
+The built-in credentials are demo-only; override them in `.env` if you expose anything. Everything stays on your machine.

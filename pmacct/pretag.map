@@ -1,0 +1,11 @@
+! Map each flow to "<link>:<direction>".
+!   ip=     the router that exported the flow (its management address)
+!   filter= which way the traffic was going, by branch LAN subnet
+!   up   = branch -> HQ      down = HQ -> branch
+!
+! Branch 1 router (r2) watches the HQ <-> Branch 1 link
+set_label=hq-b1:up   ip=172.30.0.12 filter='src net 10.1.0.0/24'
+set_label=hq-b1:down ip=172.30.0.12 filter='dst net 10.1.0.0/24'
+! Branch 2 router (r3) watches the HQ <-> Branch 2 link
+set_label=hq-b2:up   ip=172.30.0.13 filter='src net 10.2.0.0/24'
+set_label=hq-b2:down ip=172.30.0.13 filter='dst net 10.2.0.0/24'
